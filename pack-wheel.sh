@@ -54,6 +54,3 @@ Tag: py3-none-linux_x86_64
 EOF
 printf '[transcribe_cpp.native]\ncc61 = %s:descriptor\n' "$pkg" > "$info/entry_points.txt"
 uv run --no-cache --no-project --offline --python /usr/bin/python python -B -m wheel pack "$stage" --dest-dir "$dest"
-cd "$dest"
-sha256sum "$pkg-$version-py3-none-linux_x86_64.whl" > SHA256SUMS
-sha256sum --check SHA256SUMS
