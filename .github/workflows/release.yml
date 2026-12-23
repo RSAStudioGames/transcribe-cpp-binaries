@@ -1,0 +1,92 @@
+name: Build stable transcribe.cpp wheels
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+concurrency: transcribe-wheel-release
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      versions: ${{ steps.releases.outputs.versions }}
+    steps:
+      - id: releases
+        name: Find new stable releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          stable_tags() {
+            gh api --paginate "repos/$1/releases?per_page=100" |
+              jq -r '.[] | select(.draft == false and .prerelease == false)
+                | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' |
+              sort -Vu
+          }
+          upstream=$(stable_tags handy-computer/transcribe.cpp)
+          published=$(stable_tags "$GITHUB_REPOSITORY" | tail -1)
+          # Start with the latest release, then catch up in version order.
+          if [[ -z "$published" ]]; then
+            pending=$(tail -1 <<< "$upstream")
+          else
+            pending=$(printf '%s\n' "$upstream" "$published" | sort -Vu | awk -v last="$published" 'seen { print } $0 == last { seen=1 }')
+          fi
+          versions=$(jq -Rsc 'split("\n") | map(select(length > 0))' <<< "$pending")
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.versions != '[]'
+    strategy:
+      matrix:
+        version: ${{ fromJSON(needs.check.outputs.versions) }}
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - name: Prepare CUDA build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates tar curl cmake ninja-build g++-14 python-is-python3
+          ln -s /usr/local/cuda-12.9 /opt/cuda-12.9
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Build wheel
+        env:
+          BUILD_JOBS: '2'
+        run: |
+          uv pip install --python /usr/bin/python --break-system-packages wheel
+          bash build-wheel.sh "${{ matrix.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.version }}
+          path: dist/${{ matrix.version }}/
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Publish wheels in version order
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSIONS: ${{ needs.check.outputs.versions }}
+        run: |
+          set -euo pipefail
+          while read -r tag; do
+            (cd "dist/$tag" && sha256sum --check SHA256SUMS)
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "$tag" --notes "" "dist/$tag/"*.whl "dist/$tag/SHA256SUMS"
+          done < <(jq -r '.[]' <<< "$VERSIONS")
